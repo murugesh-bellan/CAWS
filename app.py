@@ -47,18 +47,59 @@ with st.sidebar:
     st.header("⚙️ Configuration")
 
     st.subheader("Model Settings")
-    model = st.selectbox(
-        "Model",
-        ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo"],
-        index=0
+
+    # Provider selection
+    provider = st.selectbox(
+        "Provider",
+        ["OpenAI", "Ollama"],
+        index=0,
+        help="Choose between OpenAI API or local Ollama models"
     )
+
+    provider_key = provider.lower()
+
+    # Model selection based on provider
+    if provider == "OpenAI":
+        model = st.selectbox(
+            "Model",
+            [
+                "gpt-4o",
+                "gpt-4o-mini",
+                "gpt-4-turbo",
+                "gpt-3.5-turbo",
+                "o1-preview",
+                "o1-mini"
+            ],
+            index=0,
+            help="o1-preview and o1-mini are reasoning models with different hallucination patterns"
+        )
+
+        # Show warning for o1 models
+        if model.startswith("o1"):
+            st.warning("⚠️ **O1 Reasoning Models**: These models use extended reasoning and may show different hallucination patterns. Good for testing CAWS detection capabilities.")
+    else:
+        # Ollama models
+        ollama_model = st.text_input(
+            "Ollama Model",
+            value=os.getenv("OLLAMA_MODEL", "llama3.2"),
+            help="Enter the name of your Ollama model (e.g., llama3.2, qwen2.5, mistral)"
+        )
+        model = ollama_model
+
+        ollama_url = st.text_input(
+            "Ollama URL",
+            value=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            help="Base URL for your Ollama server"
+        )
+
+        st.info("💡 **Ollama**: Using local models. Make sure Ollama is running with `ollama serve` and your model is pulled with `ollama pull {model}`")
 
     num_worlds = st.slider(
         "Number of Worlds",
         min_value=2,
-        max_value=3,
+        max_value=5,
         value=3,
-        help="Number of alternative scenarios to generate (including baseline)"
+        help="Number of alternative scenarios to generate (in addition to baseline)"
     )
 
     threshold = st.slider(
@@ -75,15 +116,22 @@ with st.sidebar:
     st.subheader("Environment Status")
     openai_key_set = bool(os.getenv("OPENAI_API_KEY"))
     anthropic_key_set = bool(os.getenv("ANTHROPIC_API_KEY"))
+    model_provider = os.getenv("MODEL_PROVIDER", "openai")
 
-    st.write(f"OpenAI API Key: {'✅ Set' if openai_key_set else '❌ Not Set'}")
+    if model_provider == "ollama":
+        st.write(f"Provider: Ollama (local)")
+    else:
+        st.write(f"OpenAI API Key: {'✅ Set' if openai_key_set else '❌ Not Set'}")
+
     st.write(f"Anthropic API Key: {'✅ Set' if anthropic_key_set else '❌ Not Set'}")
     st.write(f"Langfuse: {'✅ Enabled' if langfuse_enabled else '❌ Disabled'}")
 
-    if not openai_key_set:
+    # Only require OpenAI key if not using Ollama
+    if provider_key == "openai" and not openai_key_set:
         st.error("Please set OPENAI_API_KEY in your environment")
+
     if not anthropic_key_set:
-        st.error("Please set ANTHROPIC_API_KEY in your environment")
+        st.error("Please set ANTHROPIC_API_KEY in your environment (required for world generation)")
 
     st.divider()
 
@@ -91,15 +139,22 @@ with st.sidebar:
     st.markdown("""
     CAWS tests LLM reasoning by:
     1. Generating alternative scenarios (Claude)
-    2. Querying the LLM for each world (GPT)
+    2. Querying the LLM for each world
     3. Analyzing consistency across responses
 
     High consistency = Valid reasoning
     Low consistency = Likely hallucination
 
-    **Models Used:**
-    - World Generation: Claude Sonnet 4
-    - Reasoning Evaluation: GPT-4o
+    **Models:**
+    - **World Generation:** Claude Sonnet 4 (always)
+    - **Reasoning Evaluation:** Configurable
+      - **OpenAI:** GPT-4o, GPT-4o-mini, GPT-4-turbo, GPT-3.5-turbo, O1-preview, O1-mini
+      - **Ollama (local):** Llama 3.2, Qwen 2.5, Mistral, or any installed model
+
+    **Notes:**
+    - O1 models use extended reasoning chains and may exhibit different hallucination patterns
+    - Ollama enables testing with local open-source models - no API costs!
+    - Set `MODEL_PROVIDER=ollama` in .env to use Ollama by default
     """)
 
 # Main interface
@@ -127,12 +182,22 @@ with tab1:
     if evaluate_button and task_input:
         with st.spinner("Evaluating task... This may take 30-60 seconds"):
             try:
-                # Initialize CAWS
-                caws = CAWS(
-                    model=model,
-                    threshold=threshold,
-                    use_langfuse=langfuse_enabled
-                )
+                # Initialize CAWS with provider
+                if provider == "Ollama":
+                    caws = CAWS(
+                        model=model,
+                        threshold=threshold,
+                        use_langfuse=langfuse_enabled,
+                        provider="ollama",
+                        ollama_base_url=ollama_url
+                    )
+                else:
+                    caws = CAWS(
+                        model=model,
+                        threshold=threshold,
+                        use_langfuse=langfuse_enabled,
+                        provider="openai"
+                    )
 
                 # Run evaluation
                 result = asyncio.run(caws.evaluate(task_input, num_worlds=num_worlds))
@@ -152,75 +217,153 @@ with tab1:
 
                 # Display results
                 st.divider()
-                st.subheader("Evaluation Results")
+                st.subheader("📊 Evaluation Results")
 
-                # Verdict
+                # Verdict - Make it more prominent
+                st.markdown("### 🎯 Hallucination Detection Result")
                 if result.is_hallucinated:
-                    st.error("🚨 **HALLUCINATION DETECTED**\n\nThe reasoning shows low consistency across alternative scenarios, indicating potential hallucination or shortcut reasoning.")
+                    st.error("""
+                    ## 🚨 HALLUCINATION DETECTED
+
+                    The LLM's reasoning shows **low consistency** across alternative scenarios.
+
+                    **This indicates:**
+                    - Potential hallucination or fabricated reasoning
+                    - Shortcut reasoning that doesn't adapt to conditions
+                    - Template-based responses that ignore context
+
+                    **Consistency Score:** {:.3f} (below threshold of {:.2f})
+                    """.format(result.consistency_score, threshold))
                 else:
-                    st.success("✅ **VALID REASONING**\n\nThe reasoning demonstrates good consistency across alternative scenarios.")
+                    st.success("""
+                    ## ✅ VALID REASONING DETECTED
+
+                    The LLM's reasoning demonstrates **good consistency** across alternative scenarios.
+
+                    **This indicates:**
+                    - Valid causal reasoning that adapts to conditions
+                    - Context-aware responses that consider world-specific factors
+                    - Coherent logic that adjusts predictions appropriately
+
+                    **Consistency Score:** {:.3f} (above threshold of {:.2f})
+                    """.format(result.consistency_score, threshold))
 
                 # Metrics
-                col1, col2, col3, col4 = st.columns(4)
+                st.divider()
+                st.markdown("### 📈 Detailed Metrics")
 
+                # Get metrics
+                response_diversity = result.response_diversity
+                condition_awareness = result.condition_awareness
+                causal_coverage = result.causal_factor_coverage
+
+                col1, col2 = st.columns(2)
                 with col1:
                     st.metric(
-                        "Consistency Score",
+                        "🎯 Consistency Score",
                         f"{result.consistency_score:.3f}",
-                        help="Overall consistency score (higher = better)"
+                        help="Overall consistency score - Higher = Valid Reasoning, Lower = Hallucination"
                     )
 
                 with col2:
                     st.metric(
-                        "Prediction Variance",
-                        f"{result.prediction_variance:.3f}",
-                        help="How much predictions vary across worlds (higher = better adaptation)"
+                        "📊 Response Diversity",
+                        f"{response_diversity:.3f}",
+                        help="How much responses vary across worlds (higher = better adaptation)"
                     )
 
+                col3, col4, col5 = st.columns(3)
                 with col3:
                     st.metric(
-                        "Reasoning Similarity",
+                        "🧠 Reasoning Similarity",
                         f"{result.reasoning_similarity:.3f}",
-                        help="Similarity of reasoning text (lower = better adaptation)"
+                        help="Similarity of reasoning across worlds (lower = better adaptation)"
                     )
 
                 with col4:
                     st.metric(
-                        "Condition Mention Rate",
-                        f"{result.condition_mention_rate:.1%}",
-                        help="How often world conditions are mentioned (higher = better)"
+                        "👁️ Condition Awareness",
+                        f"{condition_awareness:.1%}",
+                        help="How well reasoning addresses world-specific conditions (higher = better)"
+                    )
+
+                with col5:
+                    st.metric(
+                        "🔍 Causal Factor Coverage",
+                        f"{causal_coverage:.1%}",
+                        help="How well reasoning covers causal factors from each world (higher = better)"
                     )
 
                 # World-by-World Analysis
                 st.divider()
-                st.subheader("World-by-World Analysis")
+                st.subheader(f"🌍 World-by-World Analysis ({len(result.worlds)} Worlds)")
 
                 for i, (world, response) in enumerate(zip(result.worlds, result.responses)):
-                    with st.expander(f"🌍 {world.name}", expanded=(i < 2)):
-                        st.markdown(f"**Scenario:** {world.condition}")
+                    # Create expander title with world number and name
+                    world_title = f"World {i+1}: {world.name}"
+                    if world.id == "baseline":
+                        world_title += " (Baseline)"
+
+                    with st.expander(world_title, expanded=(i == 0)):
+                        # World Details Section
+                        st.markdown("### 📋 World Details")
+
+                        col_a, col_b = st.columns(2)
+                        with col_a:
+                            st.markdown(f"**World ID:** `{world.id}`")
+                            st.markdown(f"**Expected Impact:** {world.expected_impact.upper()}")
+
+                        with col_b:
+                            if world.causal_factors:
+                                st.markdown(f"**Causal Factors:** {', '.join(world.causal_factors)}")
+                            else:
+                                st.markdown("**Causal Factors:** None specified")
+
+                        st.markdown(f"**Scenario Condition:**")
+                        st.info(world.condition)
+
+                        # Response Section
+                        st.markdown("### 💬 LLM Response")
 
                         col1, col2, col3 = st.columns(3)
 
                         with col1:
-                            st.markdown(f"**Prediction:** {response.prediction}")
+                            st.markdown(f"**Response:**")
+                            st.write(response.response)
 
                         with col2:
                             if response.confidence:
-                                st.markdown(f"**Confidence:** {response.confidence}%")
+                                st.metric("Confidence", f"{response.confidence}%")
                             else:
-                                st.markdown("**Confidence:** N/A")
+                                st.metric("Confidence", "N/A")
 
                         with col3:
                             mentions = result.detailed_analysis['world_analysis'][i]['mentions_condition']
-                            st.markdown(f"**Mentions Condition:** {'✅ Yes' if mentions else '❌ No'}")
+                            mention_label = "✅ Yes" if mentions else "❌ No"
+                            st.metric("Mentions Condition", mention_label)
 
-                        st.markdown("**Reasoning:**")
-                        st.info(response.reasoning)
+                        # Chain of Thoughts Section
+                        st.markdown("### 🧠 Chain of Thoughts (Top 5 Reasoning Factors)")
+                        if response.chain_of_thoughts:
+                            for idx, thought in enumerate(response.chain_of_thoughts, 1):
+                                st.markdown(f"**{idx}.** {thought}")
+                        else:
+                            st.warning("⚠️ No chain of thoughts provided for this world")
+
+                        # Raw Response Section
+                        st.markdown("### 📄 Full LLM Response (JSON)")
+                        st.text_area(
+                            "Raw Response",
+                            response.raw_response,
+                            height=150,
+                            key=f"raw_response_{i}",
+                            label_visibility="collapsed"
+                        )
 
                 # Langfuse link
                 if langfuse_enabled and result.trace_id:
                     st.divider()
-                    langfuse_host = os.getenv("LANGFUSE_HOST", "http://localhost:3000")
+                    langfuse_host = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
                     trace_url = f"{langfuse_host}/trace/{result.trace_id}"
                     st.markdown(f"📊 [View detailed trace in Langfuse]({trace_url})")
 
@@ -253,15 +396,53 @@ with tab2:
 
                 # Show world details in Recent Results too
                 st.markdown("---")
-                st.markdown("**World Analysis:**")
+                st.markdown(f"**World Analysis ({len(result.worlds)} Worlds):**")
                 for i, (world, response) in enumerate(zip(result.worlds, result.responses)):
-                    with st.expander(f"🌍 {world.name}", expanded=False):
-                        st.markdown(f"**Scenario:** {world.condition}")
-                        st.markdown(f"**Prediction:** {response.prediction}")
-                        if response.confidence:
-                            st.markdown(f"**Confidence:** {response.confidence}%")
-                        st.markdown("**Reasoning:**")
-                        st.info(response.reasoning)
+                    world_title = f"World {i+1}: {world.name}"
+                    if world.id == "baseline":
+                        world_title += " (Baseline)"
+
+                    with st.expander(world_title, expanded=False):
+                        # World Details
+                        st.markdown("**📋 World Details:**")
+                        col_a, col_b = st.columns(2)
+                        with col_a:
+                            st.markdown(f"**ID:** `{world.id}`")
+                            st.markdown(f"**Impact:** {world.expected_impact.upper()}")
+                        with col_b:
+                            if world.causal_factors:
+                                st.markdown(f"**Factors:** {', '.join(world.causal_factors)}")
+
+                        st.markdown(f"**Condition:** {world.condition}")
+
+                        # Response
+                        st.markdown("**💬 Response:**")
+                        st.write(response.response)
+
+                        col1, col2 = st.columns(2)
+                        with col1:
+                            if response.confidence:
+                                st.metric("Confidence", f"{response.confidence}%")
+                        with col2:
+                            mentions = result.detailed_analysis['world_analysis'][i]['mentions_condition']
+                            st.metric("Mentions Condition", "✅ Yes" if mentions else "❌ No")
+
+                        st.markdown("**🧠 Chain of Thoughts:**")
+                        if response.chain_of_thoughts:
+                            for thought_idx, thought in enumerate(response.chain_of_thoughts, 1):
+                                st.markdown(f"**{thought_idx}.** {thought}")
+                        else:
+                            st.warning("No chain of thoughts provided")
+
+                        st.markdown("---")
+                        st.markdown("**📄 Full LLM Response (JSON):**")
+                        st.text_area(
+                            "Raw Response",
+                            response.raw_response,
+                            height=150,
+                            key=f"history_{idx}_raw_response_{i}",
+                            label_visibility="collapsed"
+                        )
 
                 if st.button(f"View Full Report #{idx + 1}"):
                     report = CAWS().generate_report(result)
@@ -292,9 +473,10 @@ with tab3:
     **3. Consistency Validation**
     - Analyzes whether reasoning adapts appropriately to each world's conditions
     - Calculates multiple metrics:
-      - **Prediction Variance**: Do predictions change across worlds?
+      - **Response Diversity**: Do responses differ across worlds?
       - **Reasoning Similarity**: Is reasoning world-specific or templated?
-      - **Condition Mention Rate**: Does reasoning engage with world conditions?
+      - **Condition Awareness**: Does reasoning engage with world conditions?
+      - **Causal Factor Coverage**: Does reasoning address key causal factors?
 
     **4. Hallucination Detection**
     - Combines metrics into overall consistency score
@@ -319,6 +501,24 @@ with tab3:
     - ✅ **Scalable** - automated with minimal human effort
     - ✅ **Observable** - full Langfuse integration for debugging
 
+    #### Testing Different Models:
+
+    CAWS supports multiple OpenAI models for hallucination testing:
+
+    **Standard Models:**
+    - GPT-4o, GPT-4o-mini: Latest GPT-4 models with strong reasoning
+    - GPT-4-turbo: Previous generation GPT-4 model
+    - GPT-3.5-turbo: Faster but less capable model
+
+    **O1 Reasoning Models:**
+    - O1-preview, O1-mini: Advanced reasoning models with extended thinking
+    - These models use internal chain-of-thought reasoning
+    - Known to exhibit different hallucination patterns
+    - Excellent test cases for CAWS detection capabilities
+    - Note: O1 models may be slower due to extended reasoning
+
+    Testing across different models helps validate CAWS's ability to detect hallucinations regardless of model architecture or capabilities.
+
     #### Learn More:
 
     Read the full CAWS whitepaper in `docs/CAWS_Whitepaper.md`
@@ -329,7 +529,7 @@ st.divider()
 st.markdown(
     """
     <div style='text-align: center; color: #666; padding: 20px;'>
-        <p>🔍 CAWS v1.0 | Powered by Claude + GPT-4 | Built with Streamlit</p>
+        <p>🔍 CAWS v1.0 | Powered by Claude + OpenAI (GPT-4o, O1) | Built with Streamlit</p>
         <p>Consistency-Across-Worlds Supervision for Hallucination Detection</p>
     </div>
     """,

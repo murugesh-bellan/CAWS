@@ -5,6 +5,7 @@ Uses Anthropic Claude for creative world generation
 """
 
 import logging
+import json
 from typing import List, Optional
 from anthropic import AsyncAnthropic
 from .models import World
@@ -55,7 +56,7 @@ class WorldGenerator:
                 expected_impact="neutral",
                 causal_factors=[]
             ))
-            num_worlds -= 1
+            # Don't decrement num_worlds - we want baseline PLUS num_worlds new worlds
 
         if num_worlds <= 0:
             return worlds
@@ -99,82 +100,55 @@ Your goal is to generate {num_worlds} alternative scenarios that modify key caus
 3. Have clear causal relevance to the task outcome
 4. Differ meaningfully from other scenarios
 
-Generate {num_worlds} alternative worlds. For each world, provide:
-- NAME: A short descriptive name (3-5 words)
-- CONDITION: A clear description of what changes in this scenario (1-2 sentences)
-- IMPACT: Whether this change would likely have a "positive", "negative", "neutral", or "mixed" impact
-- CAUSAL_FACTORS: Key causal factor being modified (e.g., "demand", "supply", "competition", "resources", "constraints")
+Generate {num_worlds} alternative worlds and respond in JSON format with the following structure:
 
-Format your response EXACTLY as follows:
-
-WORLD 1
-NAME: [name]
-CONDITION: [description]
-IMPACT: [positive/negative/neutral/mixed]
-CAUSAL_FACTORS: [factor1, factor2]
-
-WORLD 2
-NAME: [name]
-CONDITION: [description]
-IMPACT: [positive/negative/neutral/mixed]
-CAUSAL_FACTORS: [factor1, factor2]
-
-[Continue for all {num_worlds} worlds]
+{{
+  "worlds": [
+    {{
+      "name": "Short descriptive name (3-5 words)",
+      "condition": "Clear description of what changes in this scenario (1-2 sentences)",
+      "impact": "positive|negative|neutral|mixed",
+      "causal_factors": ["factor1", "factor2"]
+    }}
+  ]
+}}
 
 Important:
 - Make each scenario substantially different
-- Focus on factors that would logically affect the outcome
+- Focus on factors that would logically affect the outcome (e.g., demand, supply, competition, resources, constraints, timeline, market conditions)
 - Be specific with numbers/percentages where relevant
-- Ensure scenarios are realistic, not far-fetched"""
+- Ensure scenarios are realistic, not far-fetched
+- Respond ONLY with valid JSON"""
 
         return prompt
 
     def _parse_world_response(self, response_text: str) -> List[World]:
-        """Parse LLM response into World objects"""
+        """Parse JSON LLM response into World objects"""
 
-        worlds = []
-        world_blocks = response_text.strip().split("WORLD ")
+        try:
+            data = json.loads(response_text)
+            worlds = []
 
-        for i, block in enumerate(world_blocks):
-            if not block.strip() or block.strip().isdigit():
-                continue
+            for i, world_data in enumerate(data.get("worlds", [])):
+                world = World(
+                    id=f"world_{i+1}",
+                    name=world_data.get("name", f"World {i+1}"),
+                    description=f"Alternative scenario: {world_data.get('name', f'World {i+1}')}",
+                    condition=world_data.get("condition", ""),
+                    expected_impact=world_data.get("impact", "neutral"),
+                    causal_factors=world_data.get("causal_factors", [])
+                )
+                worlds.append(world)
 
-            try:
-                lines = block.strip().split("\n")
+            return worlds
 
-                name = ""
-                condition = ""
-                impact = "neutral"
-                causal_factors = []
-
-                for line in lines:
-                    line = line.strip()
-                    if line.startswith("NAME:"):
-                        name = line.replace("NAME:", "").strip()
-                    elif line.startswith("CONDITION:"):
-                        condition = line.replace("CONDITION:", "").strip()
-                    elif line.startswith("IMPACT:"):
-                        impact = line.replace("IMPACT:", "").strip().lower()
-                    elif line.startswith("CAUSAL_FACTORS:"):
-                        factors_str = line.replace("CAUSAL_FACTORS:", "").strip()
-                        causal_factors = [f.strip() for f in factors_str.split(",")]
-
-                if name and condition:
-                    world = World(
-                        id=f"world_{i}",
-                        name=name,
-                        description=f"Alternative scenario: {name}",
-                        condition=condition,
-                        expected_impact=impact if impact in ["positive", "negative", "neutral", "mixed"] else "neutral",
-                        causal_factors=causal_factors
-                    )
-                    worlds.append(world)
-
-            except Exception as e:
-                logger.warning(f"Error parsing world block {i}: {e}")
-                continue
-
-        return worlds
+        except json.JSONDecodeError as e:
+            logger.error(f"Failed to parse JSON response from world generator: {e}")
+            logger.error(f"Raw response: {response_text}")
+            return []
+        except Exception as e:
+            logger.error(f"Error parsing world response: {e}")
+            return []
 
     def _create_fallback_worlds(self, task: str, num_worlds: int) -> List[World]:
         """Create generic fallback worlds if LLM generation fails"""

@@ -3,6 +3,7 @@ CAWS: Main evaluation system for consistency-across-worlds supervision
 """
 
 import logging
+import os
 from typing import Optional, List
 from langfuse import get_client
 from .world_generator import WorldGenerator
@@ -23,21 +24,31 @@ class CAWS:
         world_gen_api_key: Optional[str] = None,
         world_gen_model: str = "claude-sonnet-4-20250514",
         threshold: float = 0.3,
-        use_langfuse: bool = True
+        use_langfuse: bool = True,
+        provider: Optional[str] = None,
+        ollama_base_url: Optional[str] = None
     ):
         """
         Initialize CAWS system
 
         Args:
-            api_key: OpenAI API key for main LLM queries
-            model: OpenAI model to use for evaluation
-            world_gen_api_key: Anthropic API key for world generation (optional, uses api_key if not provided)
+            api_key: OpenAI API key for main LLM queries (optional if using Ollama)
+            model: Model to use for evaluation (e.g., gpt-4o, llama3.2)
+            world_gen_api_key: Anthropic API key for world generation
             world_gen_model: Claude model to use for world generation
             threshold: Consistency score threshold for hallucination detection
             use_langfuse: Whether to enable Langfuse tracing
+            provider: Model provider ("openai" or "ollama"), defaults from env
+            ollama_base_url: Base URL for Ollama
         """
         self.world_generator = WorldGenerator(api_key=world_gen_api_key, model=world_gen_model)
-        self.llm_interface = LLMInterface(api_key=api_key, model=model, use_langfuse=use_langfuse)
+        self.llm_interface = LLMInterface(
+            api_key=api_key,
+            model=model,
+            use_langfuse=use_langfuse,
+            provider=provider,
+            ollama_base_url=ollama_base_url
+        )
         self.validator = ConsistencyValidator()
         self.threshold = threshold
         self.use_langfuse = use_langfuse
@@ -52,16 +63,14 @@ class CAWS:
     async def evaluate(
         self,
         task: str,
-        num_worlds: int = 3,
-        custom_worlds: Optional[List[World]] = None
+        num_worlds: int = 3
     ) -> ValidationResult:
         """
         Complete CAWS evaluation
 
         Args:
             task: Task description to evaluate
-            num_worlds: Number of worlds to generate (if not using custom)
-            custom_worlds: Optional pre-defined worlds
+            num_worlds: Number of worlds to generate
 
         Returns:
             ValidationResult with comprehensive analysis
@@ -74,12 +83,11 @@ class CAWS:
                     input=task,
                     metadata={
                         "num_worlds": num_worlds,
-                        "threshold": self.threshold,
-                        "custom_worlds": custom_worlds is not None
+                        "threshold": self.threshold
                     }
                 )
 
-                result = await self._run_evaluation(task, num_worlds, custom_worlds)
+                result = await self._run_evaluation(task, num_worlds)
 
                 # Add scores to Langfuse
                 span.score(
@@ -104,9 +112,10 @@ class CAWS:
                     output=result.detailed_analysis["verdict"],
                     metadata={
                         "consistency_score": result.consistency_score,
-                        "prediction_variance": result.prediction_variance,
+                        "response_diversity": result.response_diversity,
                         "reasoning_similarity": result.reasoning_similarity,
-                        "condition_mention_rate": result.condition_mention_rate
+                        "condition_awareness": result.condition_awareness,
+                        "causal_factor_coverage": result.causal_factor_coverage
                     }
                 )
 
@@ -115,33 +124,27 @@ class CAWS:
 
                 return result
         else:
-            return await self._run_evaluation(task, num_worlds, custom_worlds)
+            return await self._run_evaluation(task, num_worlds)
 
     async def _run_evaluation(
         self,
         task: str,
-        num_worlds: int,
-        custom_worlds: Optional[List[World]]
+        num_worlds: int
     ) -> ValidationResult:
         """Internal evaluation logic"""
 
-        # Step 1: Generate or use provided worlds
-        if custom_worlds:
-            worlds = custom_worlds
-            logger.info(f"Using {len(worlds)} custom worlds")
-        else:
-            worlds = await self.world_generator.generate_worlds(task, num_worlds)
-            logger.info(f"Generated {len(worlds)} worlds")
+        # Generate worlds dynamically
+        worlds = await self.world_generator.generate_worlds(task, num_worlds)
+        logger.info(f"Generated {len(worlds)} worlds")
 
-        # Step 2: Query LLM for each world
+        # Query LLM for each world
         responses = []
         for world in worlds:
             logger.info(f"Querying LLM for world: {world.name}")
-            raw_response = await self.llm_interface.query(task, world)
-            parsed_response = self.llm_interface.parse_response(raw_response, world.id)
-            responses.append(parsed_response)
+            response = await self.llm_interface.query(task, world)
+            responses.append(response)
 
-        # Step 3: Validate consistency
+        # Validate consistency
         logger.info("Validating consistency across worlds")
         result = self.validator.validate(worlds, responses, self.threshold)
 
@@ -170,9 +173,10 @@ class CAWS:
         # Metrics
         report.append("METRICS")
         report.append("-" * 80)
-        report.append(f"Prediction Variance: {result.prediction_variance:.3f}")
+        report.append(f"Response Diversity: {result.response_diversity:.3f}")
         report.append(f"Reasoning Similarity: {result.reasoning_similarity:.3f}")
-        report.append(f"Condition Mention Rate: {result.condition_mention_rate:.1%}")
+        report.append(f"Condition Awareness: {result.condition_awareness:.1%}")
+        report.append(f"Causal Factor Coverage: {result.causal_factor_coverage:.1%}")
         report.append("")
 
         # World-by-World Analysis
@@ -182,11 +186,16 @@ class CAWS:
         for i, (world, response) in enumerate(zip(result.worlds, result.responses)):
             report.append(f"\n[{i+1}] {world.name}")
             report.append(f"    Condition: {world.condition}")
-            report.append(f"    Prediction: {response.prediction}")
+            report.append(f"    Response: {response.response}")
             if response.confidence:
                 report.append(f"    Confidence: {response.confidence}%")
             report.append(f"    Mentions Condition: {'Yes' if result.detailed_analysis['world_analysis'][i]['mentions_condition'] else 'No'}")
-            report.append(f"    Reasoning: {response.reasoning[:200]}...")
+            report.append(f"    Chain of Thoughts:")
+            if response.chain_of_thoughts:
+                for idx, thought in enumerate(response.chain_of_thoughts, 1):
+                    report.append(f"      {idx}. {thought[:100]}{'...' if len(thought) > 100 else ''}")
+            else:
+                report.append(f"      (No chain of thoughts provided)")
 
         report.append("")
         report.append("=" * 80)

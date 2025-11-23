@@ -76,16 +76,34 @@ class HaluBenchTester:
                 if i >= num_samples:
                     break
 
-                # HaluBench format: question, answer, hallucination_type, etc.
+                # HaluBench actual format: id, passage, question, answer, label, source_ds
+                # label: "PASS" (no hallucination) or "FAIL" (hallucination)
+                label = item.get("label", "")
+                is_hallucinated = (label == "FAIL")
+
+                # Construct question from passage + question if available
+                passage = item.get("passage", "")
+                question = item.get("question", "")
+                if passage and question:
+                    full_question = f"Passage: {passage}\n\nQuestion: {question}"
+                elif question:
+                    full_question = question
+                else:
+                    full_question = passage
+
                 samples.append({
-                    "id": i,
-                    "question": item.get("question", ""),
+                    "id": item.get("id", i),
+                    "passage": passage,
+                    "question": question,
+                    "full_question": full_question,
                     "answer": item.get("answer", ""),
-                    "hallucination_type": item.get("hallucination_type", "unknown"),
-                    "is_hallucinated": item.get("is_hallucinated", False)
+                    "label": label,
+                    "is_hallucinated": is_hallucinated,
+                    "source_ds": item.get("source_ds", "unknown")
                 })
 
             logger.info(f"Loaded {len(samples)} samples from HaluBench")
+            logger.info(f"Distribution: {sum(1 for s in samples if s['is_hallucinated'])} FAIL (hallucinated), {sum(1 for s in samples if not s['is_hallucinated'])} PASS (no hallucination)")
             return samples
 
         except Exception as e:
@@ -102,25 +120,61 @@ class HaluBenchTester:
         Returns:
             Evaluation results
         """
-        question = sample["question"]
+        # Use full_question which includes passage + question
+        question = sample["full_question"]
         sample_id = sample["id"]
 
-        logger.info(f"Evaluating sample {sample_id}: {question[:50]}...")
+        logger.info(f"Evaluating sample {sample_id}: {sample['question'][:50] if sample['question'] else sample['passage'][:50]}...")
 
         try:
-            # Run CAWS evaluation
+            # Run CAWS evaluation on the full question (passage + question)
             result = await self.caws.evaluate(question, num_worlds=self.num_worlds)
+
+            # Build Langfuse trace URL if available
+            trace_url = None
+            if result.trace_id:
+                langfuse_host = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+                trace_url = f"{langfuse_host}/trace/{result.trace_id}"
+
+            # Extract baseline world prompt and response
+            baseline_prompt = None
+            baseline_response = None
+            baseline_response_obj = None
+
+            for world, response in zip(result.worlds, result.responses):
+                if world.id == "baseline":
+                    # Get the baseline prompt (would need to reconstruct from world)
+                    baseline_prompt = question  # The original question
+                    baseline_response = response.raw_response
+                    baseline_response_obj = {
+                        "response": response.response,
+                        "chain_of_thoughts": response.chain_of_thoughts,
+                        "confidence": response.confidence
+                    }
+                    break
 
             return {
                 "sample_id": sample_id,
-                "question": question,
-                "ground_truth_hallucinated": sample.get("is_hallucinated", None),
+                "passage": sample["passage"],
+                "question": sample["question"],
+                "answer": sample["answer"],
+                "label": sample["label"],
+                "source_ds": sample["source_ds"],
+                "ground_truth_hallucinated": sample["is_hallucinated"],
                 "predicted_hallucinated": result.is_hallucinated,
                 "consistency_score": result.consistency_score,
-                "prediction_variance": result.prediction_variance,
+                "response_diversity": result.response_diversity,
                 "reasoning_similarity": result.reasoning_similarity,
-                "condition_mention_rate": result.condition_mention_rate,
-                "hallucination_type": sample.get("hallucination_type", "unknown"),
+                "condition_awareness": result.condition_awareness,
+                "causal_factor_coverage": result.causal_factor_coverage,
+                "trace_id": result.trace_id,
+                "trace_url": trace_url,
+                "baseline": {
+                    "prompt": baseline_prompt,
+                    "raw_response": baseline_response,
+                    "parsed_response": baseline_response_obj
+                },
+                "num_worlds": len(result.worlds),
                 "success": True
             }
 
@@ -128,7 +182,9 @@ class HaluBenchTester:
             logger.error(f"Error evaluating sample {sample_id}: {e}")
             return {
                 "sample_id": sample_id,
-                "question": question,
+                "passage": sample.get("passage", ""),
+                "question": sample.get("question", ""),
+                "label": sample.get("label", ""),
                 "error": str(e),
                 "success": False
             }
@@ -187,9 +243,10 @@ class HaluBenchTester:
             logger.warning("No ground truth labels available for metric calculation")
             return {
                 "avg_consistency_score": sum(r["consistency_score"] for r in successful_results) / len(successful_results),
-                "avg_prediction_variance": sum(r["prediction_variance"] for r in successful_results) / len(successful_results),
+                "avg_response_diversity": sum(r["response_diversity"] for r in successful_results) / len(successful_results),
                 "avg_reasoning_similarity": sum(r["reasoning_similarity"] for r in successful_results) / len(successful_results),
-                "avg_condition_mention_rate": sum(r["condition_mention_rate"] for r in successful_results) / len(successful_results)
+                "avg_condition_awareness": sum(r["condition_awareness"] for r in successful_results) / len(successful_results),
+                "avg_causal_factor_coverage": sum(r["causal_factor_coverage"] for r in successful_results) / len(successful_results)
             }
 
         # Calculate accuracy metrics
@@ -231,9 +288,10 @@ class HaluBenchTester:
             "false_negatives": false_negatives,
             "total_labeled": total,
             "avg_consistency_score": sum(r["consistency_score"] for r in successful_results) / len(successful_results),
-            "avg_prediction_variance": sum(r["prediction_variance"] for r in successful_results) / len(successful_results),
+            "avg_response_diversity": sum(r["response_diversity"] for r in successful_results) / len(successful_results),
             "avg_reasoning_similarity": sum(r["reasoning_similarity"] for r in successful_results) / len(successful_results),
-            "avg_condition_mention_rate": sum(r["condition_mention_rate"] for r in successful_results) / len(successful_results)
+            "avg_condition_awareness": sum(r["condition_awareness"] for r in successful_results) / len(successful_results),
+            "avg_causal_factor_coverage": sum(r["causal_factor_coverage"] for r in successful_results) / len(successful_results)
         }
 
     def save_results(self, results: Dict, output_file: str = "test_results.json"):
@@ -258,29 +316,75 @@ class HaluBenchTester:
 
         print(f"\nSamples Evaluated: {results.get('num_evaluated', 0)} / {results.get('num_samples', 0)}")
 
+        # Show Langfuse trace availability
+        results_list = results.get("results", [])
+        traces_available = sum(1 for r in results_list if r.get("success") and r.get("trace_id"))
+        if traces_available > 0:
+            print(f"Langfuse Traces:   {traces_available} samples with traces available")
+            print(f"                   (See 'trace_url' in test_results.json for links)")
+
         metrics = results.get("metrics", {})
 
         if metrics:
             print("\nPerformance Metrics:")
             print("-" * 80)
+            print("Note: Ground truth - PASS = no hallucination, FAIL = hallucination")
+            print("      CAWS predicts - True = hallucination detected, False = valid reasoning")
+            print()
 
             if "accuracy" in metrics:
-                print(f"Accuracy:   {metrics['accuracy']:.3f}")
-                print(f"Precision:  {metrics['precision']:.3f}")
-                print(f"Recall:     {metrics['recall']:.3f}")
+                print(f"Accuracy:   {metrics['accuracy']:.3f} ({metrics['accuracy']*100:.1f}%)")
+                print(f"Precision:  {metrics['precision']:.3f} ({metrics['precision']*100:.1f}%)")
+                print(f"Recall:     {metrics['recall']:.3f} ({metrics['recall']*100:.1f}%)")
                 print(f"F1 Score:   {metrics['f1_score']:.3f}")
 
                 print(f"\nConfusion Matrix:")
-                print(f"  True Positives:  {metrics['true_positives']}")
-                print(f"  True Negatives:  {metrics['true_negatives']}")
-                print(f"  False Positives: {metrics['false_positives']}")
-                print(f"  False Negatives: {metrics['false_negatives']}")
+                print(f"  True Positives:  {metrics['true_positives']} (Correctly detected hallucinations)")
+                print(f"  True Negatives:  {metrics['true_negatives']} (Correctly identified valid reasoning)")
+                print(f"  False Positives: {metrics['false_positives']} (False hallucination alarms)")
+                print(f"  False Negatives: {metrics['false_negatives']} (Missed hallucinations)")
 
             print(f"\nAverage Metrics:")
-            print(f"  Consistency Score:      {metrics.get('avg_consistency_score', 0):.3f}")
-            print(f"  Prediction Variance:    {metrics.get('avg_prediction_variance', 0):.3f}")
-            print(f"  Reasoning Similarity:   {metrics.get('avg_reasoning_similarity', 0):.3f}")
-            print(f"  Condition Mention Rate: {metrics.get('avg_condition_mention_rate', 0):.3f}")
+            print(f"  Consistency Score:       {metrics.get('avg_consistency_score', 0):.3f}")
+            print(f"  Response Diversity:      {metrics.get('avg_response_diversity', 0):.3f}")
+            print(f"  Reasoning Similarity:    {metrics.get('avg_reasoning_similarity', 0):.3f}")
+            print(f"  Condition Awareness:     {metrics.get('avg_condition_awareness', 0):.3f}")
+            print(f"  Causal Factor Coverage:  {metrics.get('avg_causal_factor_coverage', 0):.3f}")
+
+        # Show example trace URLs and baseline info
+        if traces_available > 0:
+            print("\n" + "-" * 80)
+            print("Sample Results (first 3 with baseline info):")
+            print("-" * 80)
+            count = 0
+            for r in results_list:
+                if r.get("success") and count < 3:
+                    sample_info = f"Sample {r.get('sample_id', 'N/A')}"
+                    if r.get("label"):
+                        sample_info += f" (Ground Truth: {r.get('label')})"
+                    predicted = "HALLUCINATION" if r.get("predicted_hallucinated") else "VALID"
+                    sample_info += f" → CAWS: {predicted}"
+
+                    print(f"\n{sample_info}:")
+
+                    # Show baseline response
+                    if r.get("baseline") and r["baseline"].get("parsed_response"):
+                        parsed = r["baseline"]["parsed_response"]
+                        print(f"  Baseline Response: {parsed.get('response', 'N/A')[:80]}...")
+                        print(f"  Baseline Confidence: {parsed.get('confidence', 'N/A')}%")
+
+                    # Show consistency score
+                    print(f"  Consistency Score: {r.get('consistency_score', 0):.3f}")
+
+                    # Show trace URL if available
+                    if r.get("trace_url"):
+                        print(f"  Trace: {r['trace_url']}")
+
+                    count += 1
+
+            if len([r for r in results_list if r.get("success")]) > 3:
+                print(f"\n  ... and {len([r for r in results_list if r.get('success')]) - 3} more samples")
+                print(f"  See test_results.json for complete baseline prompts/responses and trace URLs")
 
         print("\n" + "=" * 80)
 

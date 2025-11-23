@@ -20,8 +20,8 @@ class LLMResponse(BaseModel):
     """Parsed LLM response for a world"""
     world_id: str
     raw_response: str
-    prediction: str
-    reasoning: str
+    response: str
+    chain_of_thoughts: List[str] = Field(default_factory=list, description="Top 5 reasoning factors")
     confidence: Optional[float] = None
 
 
@@ -29,9 +29,10 @@ class ValidationResult(BaseModel):
     """Results of CAWS validation"""
     consistency_score: float
     is_hallucinated: bool
-    prediction_variance: float
+    response_diversity: float
     reasoning_similarity: float
-    condition_mention_rate: float
+    condition_awareness: float
+    causal_factor_coverage: float
     worlds: List[World]
     responses: List[LLMResponse]
     detailed_analysis: Dict

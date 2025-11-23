@@ -4,14 +4,16 @@
 
 CAWS implements CAWS (Consistency-Across-Worlds Supervision), a novel approach to detecting hallucinations by testing whether LLM reasoning adapts appropriately across multiple plausible alternative scenarios.
 
-## Hybrid Architecture
+## Flexible Model Architecture
 
-CAWS uses a **hybrid model approach** for optimal performance:
+CAWS supports multiple model providers and configurations:
 
-- **World Generation**: Anthropic Claude Sonnet 4 (creative, diverse scenarios)
-- **LLM Evaluation**: OpenAI GPT-4o (fast, cost-effective queries)
+- **World Generation**: Always uses Anthropic Claude (creative, diverse scenarios)
+- **LLM Evaluation**: Choose from:
+  - **OpenAI** (GPT-4o, GPT-4o-mini, o1-preview, o1-mini)
+  - **Ollama** (llama3.2, qwen2.5, mistral, or any local model)
 
-This architecture leverages each model's strengths for best results.
+This flexible architecture lets you test different models and run evaluations locally or in the cloud.
 
 ## Features
 
@@ -20,7 +22,8 @@ This architecture leverages each model's strengths for best results.
 - **Langfuse Integration**: Full observability and tracing for debugging and analysis
 - **Interactive UI**: Streamlit interface for easy testing and exploration
 - **HaluBench Testing**: Automated testing on standardized hallucination detection datasets
-- **Configurable**: Adjustable worlds (max 3), thresholds, and models
+- **Multiple Model Support**: OpenAI (including O1 models) and Ollama local models
+- **Configurable**: Adjustable worlds (max 5), thresholds, and models
 
 ## How It Works
 
@@ -31,29 +34,44 @@ Dynamically generates alternative scenarios that modify key causal factors:
 - **Baseline**: Original conditions as stated
 - **World 1**: Modified scenario (e.g., increased demand)
 - **World 2**: Different modification (e.g., supply constraints)
+- **World 3+**: Additional variations (configurable up to 5 total worlds)
 
 ### 2. LLM Reasoning
-Queries the LLM independently for each world, extracting:
-- Prediction (Very Unlikely → Very Likely)
-- Detailed reasoning
-- Confidence level
+Queries the LLM independently for each world using structured JSON responses:
+- **Response**: The LLM's answer or prediction
+- **Chain of Thoughts**: Top 5 key reasoning factors
+- **Confidence**: 0-100 confidence score
+
+The LLM receives world conditions naturally integrated into the prompt without knowing it's being tested for consistency.
 
 ### 3. Consistency Validation
-Analyzes three key metrics:
-- **Prediction Variance**: Do predictions change appropriately?
-- **Reasoning Similarity**: Is reasoning world-specific or templated?
-- **Condition Mention Rate**: Does reasoning engage with world conditions?
+Analyzes four key metrics using semantic embeddings:
+- **Response Diversity** (30% weight): Do responses vary appropriately across worlds?
+- **Reasoning Similarity** (25% weight): Is reasoning world-specific or templated?
+- **Condition Awareness** (25% weight): Does reasoning engage with world conditions?
+- **Causal Factor Coverage** (20% weight): Are causal factors addressed in reasoning?
 
-**Valid reasoning** adapts to changing conditions.
-**Hallucinated reasoning** stays uniform across worlds.
+**Consistency Score Formula**:
+```
+consistency_score = (0.30 × response_diversity) +
+                   (0.25 × (1 - reasoning_similarity)) +
+                   (0.25 × condition_awareness) +
+                   (0.20 × causal_factor_coverage)
+```
+
+**Valid reasoning** adapts to changing conditions (high consistency score).
+**Hallucinated reasoning** stays uniform across worlds (low consistency score).
+
+**Detection**: `is_hallucinated = (consistency_score < threshold)`
 
 ## Installation
 
 ### Prerequisites
 - Python 3.9+
-- **OpenAI API key** (for LLM evaluation)
-- **Anthropic API key** (for world generation)
-- (Optional) Langfuse instance for observability
+- **Anthropic API key** (required for world generation)
+- **OpenAI API key** (optional, for cloud LLM evaluation) OR
+- **Ollama** (optional, for local LLM evaluation)
+- (Optional) Langfuse account for observability
 - [uv](https://github.com/astral-sh/uv) package manager
 
 ### Setup
@@ -81,14 +99,31 @@ cp .env.example .env
 
 Required environment variables:
 ```bash
-# Both keys required for hybrid architecture
-OPENAI_API_KEY=your_openai_key_here        # For LLM queries
-ANTHROPIC_API_KEY=your_anthropic_key_here  # For world generation
+# Required: Anthropic API key for world generation
+ANTHROPIC_API_KEY=your_anthropic_key_here
 
-# Optional (for Langfuse observability)
+# Model Provider Configuration
+MODEL_PROVIDER=openai  # or "ollama" for local models
+DEFAULT_MODEL=gpt-4o   # OpenAI: gpt-4o, o1-preview, etc.
+
+# OpenAI Configuration (if using OpenAI)
+OPENAI_API_KEY=your_openai_key_here
+
+# Ollama Configuration (if using Ollama)
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=llama3.2
+
+# World Generation Model (Claude)
+WORLD_GEN_MODEL=claude-sonnet-4-20250514
+
+# CAWS Parameters
+DEFAULT_NUM_WORLDS=3
+DEFAULT_THRESHOLD=0.3
+
+# Optional: Langfuse observability
 LANGFUSE_PUBLIC_KEY=your_key_here
 LANGFUSE_SECRET_KEY=your_key_here
-LANGFUSE_HOST=http://localhost:3000
+LANGFUSE_HOST=https://cloud.langfuse.com
 ```
 
 ## Usage
@@ -106,10 +141,15 @@ uv run streamlit run app.py
 ```
 
 Then:
-1. Enter your task/question/prompt
-2. Configure settings (number of worlds, threshold)
-3. Click "Evaluate"
-4. View detailed results and analysis
+1. Select provider (OpenAI or Ollama) and model
+2. Enter your task/question/prompt
+3. Configure settings (number of worlds: 1-5, threshold: 0.0-1.0)
+4. Click "Evaluate"
+5. View detailed results:
+   - Hallucination detection verdict
+   - Consistency score and component metrics
+   - World-by-world analysis with full LLM responses
+   - Langfuse trace links (if enabled)
 
 ### Option 2: Python API
 
@@ -117,9 +157,19 @@ Then:
 import asyncio
 from caws.caws_main import CAWS
 
-# Initialize
+# Initialize with OpenAI
 caws = CAWS(
     model="gpt-4o",
+    provider="openai",
+    threshold=0.3,
+    use_langfuse=True
+)
+
+# Or initialize with Ollama for local models
+caws = CAWS(
+    model="llama3.2",
+    provider="ollama",
+    ollama_base_url="http://localhost:11434",
     threshold=0.3,
     use_langfuse=True
 )
@@ -152,12 +202,17 @@ uv run python test_halubench.py
 Configure via environment variables:
 ```bash
 TEST_NUM_SAMPLES=10    # Number of samples to test
-TEST_NUM_WORLDS=3      # Worlds per evaluation
-TEST_THRESHOLD=0.3     # Detection threshold
+TEST_NUM_WORLDS=3      # Worlds per evaluation (baseline + N new worlds)
+TEST_THRESHOLD=0.3     # Detection threshold (consistency_score < threshold = hallucination)
 USE_LANGFUSE=true      # Enable Langfuse tracing
 ```
 
-Results are saved to `data/test_results.json`.
+Results are saved to `data/test_results.json` with:
+- Ground truth vs predicted labels
+- Accuracy, precision, recall, F1 scores
+- Langfuse trace URLs for each sample
+- Baseline prompts and responses
+- Full consistency metrics
 
 ## Project Structure
 
@@ -187,38 +242,57 @@ caws/
 
 ### Models
 
-**Hybrid Architecture (Default)**:
-- **World Generation**: `claude-sonnet-4-20250514` (Anthropic)
-- **LLM Evaluation**: `gpt-4o` (OpenAI, default)
-
-**Alternative GPT Models** (for evaluation):
-- `gpt-4o` (default, recommended)
-- `gpt-4o-mini` (faster, cost-effective)
-- `gpt-4-turbo`
-- `gpt-3.5-turbo` (legacy)
-
-**Alternative Claude Models** (for world generation):
-- `claude-sonnet-4-20250514` (default)
+**World Generation** (always Claude):
+- `claude-sonnet-4-20250514` (default, recommended)
 - `claude-3-5-sonnet-20241022`
 - `claude-3-opus-20240229`
 
+**LLM Evaluation - OpenAI**:
+- `gpt-4o` (default, recommended)
+- `gpt-4o-mini` (faster, cost-effective)
+- `gpt-4-turbo`
+- `gpt-3.5-turbo`
+- `o1-preview` (advanced reasoning, known higher hallucination rate)
+- `o1-mini` (compact reasoning model)
+
+**LLM Evaluation - Ollama (Local)**:
+- `llama3.2` (recommended for local testing)
+- `qwen2.5`
+- `mistral`
+- Any model installed in your Ollama instance
+
+**Note**: O1 models use special API parameters (no temperature, `max_completion_tokens` instead of `max_tokens`) and are automatically handled by CAWS.
+
 ### Number of Worlds
 
-- **Default**: 3 (baseline + 2 alternatives)
-- **Range**: 2-3 worlds
+- **Default**: 3 (baseline + 3 new worlds = 4 total)
+- **Range**: 1-5 new worlds (plus baseline)
 - **Trade-off**: More worlds = better coverage but higher cost/latency
+- **Note**: Baseline world is always included in addition to the requested number of worlds
 
 ### Consistency Threshold
 
+The threshold determines hallucination detection: `is_hallucinated = (consistency_score < threshold)`
+
 - **Default**: 0.3
 - **Range**: 0.0 - 1.0
-- **Lower threshold** = stricter detection (more false positives)
-- **Higher threshold** = lenient detection (more false negatives)
+- **Lower threshold** = stricter detection (fewer false negatives, more false positives)
+- **Higher threshold** = lenient detection (fewer false positives, more false negatives)
+
+**How to tune**:
+1. Run HaluBench tests with default threshold (0.3)
+2. Review precision, recall, and F1 score in results
+3. Adjust threshold based on your priorities:
+   - Need high precision (avoid false alarms)? Increase threshold to 0.4-0.5
+   - Need high recall (catch all hallucinations)? Decrease threshold to 0.2-0.25
+   - Want balanced F1 score? Keep around 0.3 and tune based on results
 
 Recommended thresholds by domain:
-- Medical/Critical: 0.4-0.5 (high precision)
-- Business/General: 0.3 (balanced)
-- Creative/Exploratory: 0.2 (high recall)
+- **Medical/Critical**: 0.4-0.5 (high precision, avoid false positives)
+- **Business/General**: 0.3 (balanced F1 score)
+- **Creative/Exploratory**: 0.2 (high recall, catch more issues)
+- **High-quality models**: 0.25-0.3
+- **Lower-quality models**: 0.35-0.4 (adjust upward if too many false positives)
 
 ## Interpreting Results
 
@@ -230,17 +304,50 @@ Recommended thresholds by domain:
 
 ### Component Metrics
 
-1. **Prediction Variance** (higher = better)
-   - Measures how much predictions change across worlds
-   - High variance = reasoning adapts to conditions
+All metrics use semantic embeddings (SentenceTransformer) for robust similarity analysis:
 
-2. **Reasoning Similarity** (lower = better)
-   - Measures semantic similarity of reasoning text
-   - Low similarity = world-specific reasoning
+1. **Response Diversity** (0.0-1.0, higher = better)
+   - Measures how much responses vary across worlds using cosine similarity
+   - High diversity = reasoning adapts appropriately
+   - Formula: `1.0 - mean(pairwise_similarities)`
 
-3. **Condition Mention Rate** (higher = better)
-   - Percentage of worlds where conditions are mentioned
+2. **Reasoning Similarity** (0.0-1.0, lower = better)
+   - Measures semantic similarity of chain-of-thought reasoning
+   - Low similarity = world-specific reasoning, not templated
+   - Used inverted in consistency score: `(1.0 - reasoning_similarity)`
+
+3. **Condition Awareness** (0.0-1.0, higher = better)
+   - Semantic relevance of reasoning to world conditions and causal factors
+   - Threshold: similarity > 0.3 indicates awareness
    - High rate = engaging with world-specific factors
+
+4. **Causal Factor Coverage** (0.0-1.0, higher = better)
+   - How well chain of thoughts cover each world's causal factors
+   - Threshold: factor covered if similarity > 0.25
+   - Formula: `covered_factors / total_factors`
+
+### HaluBench Test Metrics
+
+When running HaluBench tests, you'll see standard classification metrics:
+
+- **Accuracy**: (TP + TN) / Total - Overall correctness
+- **Precision**: TP / (TP + FP) - Of detected hallucinations, how many were real?
+- **Recall**: TP / (TP + FN) - Of actual hallucinations, how many did we catch?
+- **F1 Score**: Harmonic mean of precision and recall
+- **True Positives**: Correctly detected hallucinations
+- **True Negatives**: Correctly identified valid reasoning
+- **False Positives**: False hallucination alarms
+- **False Negatives**: Missed hallucinations
+
+**Example Interpretation**:
+```json
+{
+  "accuracy": 0.5,      // 50% correct overall
+  "precision": 1.0,     // 100% of detected hallucinations were real (no false alarms)
+  "recall": 0.5,        // Caught 50% of actual hallucinations (missed 50%)
+  "f1_score": 0.667     // Balanced score between precision and recall
+}
+```
 
 ## Examples
 
@@ -280,10 +387,18 @@ CAWS includes full Langfuse integration for observability:
 
 - **Trace every evaluation**: World generation, LLM queries, consistency analysis
 - **Score tracking**: Consistency scores, component metrics
-- **Automatic tagging**: Hallucinations flagged as "Bad Behaviour"
+- **Automatic tagging**: Hallucinations flagged with "Hallucination Detected" tag
 - **Debug friendly**: View full prompts, responses, and analysis
+- **HaluBench traces**: Test results include clickable trace URLs for each sample
 
-View traces at: `http://localhost:3000` (or your Langfuse host)
+View traces at: `https://cloud.langfuse.com` (default) or your custom Langfuse host
+
+Configure in `.env`:
+```bash
+LANGFUSE_PUBLIC_KEY=your_key
+LANGFUSE_SECRET_KEY=your_secret
+LANGFUSE_HOST=https://cloud.langfuse.com
+```
 
 ## Limitations
 
@@ -303,70 +418,44 @@ View traces at: `http://localhost:3000` (or your Langfuse host)
 ## Troubleshooting
 
 ### Issue: No API key error
-**Solution**: Set `OPENAI_API_KEY` in `.env` or environment
+**Solution**:
+- For OpenAI: Set `OPENAI_API_KEY` in `.env`
+- For Anthropic: Set `ANTHROPIC_API_KEY` in `.env` (always required)
+- For Ollama: No API key needed, just ensure Ollama is running
 
 ### Issue: Langfuse connection failed
-**Solution**: Either fix Langfuse config or set `use_langfuse=False`
+**Solution**:
+- Check `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in `.env`
+- Verify `LANGFUSE_HOST` is correct (default: https://cloud.langfuse.com)
+- Or set `use_langfuse=False` in code/UI to disable
 
-### Issue: Low prediction variance
-**Solution**: World generation may not be diverse enough - try different prompts
+### Issue: JSON parsing errors with O1 models
+**Solution**: CAWS automatically handles O1 models with special prompts and retry logic. If issues persist, O1 models may return non-JSON content - check Langfuse traces.
 
-### Issue: High false positive rate
-**Solution**: Lower threshold (e.g., 0.2) or adjust for domain specifics
+### Issue: Ollama connection refused
+**Solution**:
+- Ensure Ollama is running: `ollama serve`
+- Check `OLLAMA_BASE_URL` in `.env` (default: http://localhost:11434)
+- Verify model is installed: `ollama list`
+
+### Issue: Response content is None from LLM
+**Solution**: This is usually API rate limiting or content filtering. CAWS has automatic retry logic (3 attempts with exponential backoff). Check Langfuse traces for details.
+
+### Issue: Low response diversity / High false positive rate
+**Solution**:
+- Increase threshold (e.g., 0.35-0.4) to be more lenient
+- World generation may not be diverse enough - try different prompts
+- Some tasks naturally have consistent responses across worlds
+
+### Issue: High false negative rate (missing hallucinations)
+**Solution**:
+- Decrease threshold (e.g., 0.2-0.25) to be stricter
+- Increase number of worlds for better detection
+- Review HaluBench results to tune threshold
 
 ### Issue: HuggingFace dataset loading fails
-**Solution**: Ensure `datasets` package is installed and internet connection available
+**Solution**: Ensure `datasets` package is installed (`uv sync`) and internet connection available
 
-## Performance
+### Issue: Baseline world not showing in results
+**Solution**: Baseline is always included. Check that num_worlds setting is correct - you'll get baseline + N new worlds.
 
-Typical evaluation timing (3 worlds):
-- World generation: ~3-4s (Claude)
-- LLM queries (parallel): ~3-6s (GPT)
-- Consistency analysis: ~2-3s
-- **Total**: ~10-15s per evaluation
-
-Cost per evaluation (hybrid):
-- World generation (Claude, 1 call): ~$0.01
-- LLM queries (GPT-4o, 3 calls): ~$0.03
-- **Total**: ~$0.04 per evaluation
-
-Alternative configurations:
-- With GPT-4o-mini queries: ~$0.015
-- All Claude: ~$0.05
-- All GPT-4o: ~$0.04
-
-## Citation
-
-If you use CAWS in your research, please cite the CAWS whitepaper:
-
-```
-Consistency-Across-Worlds Supervision (CAWS):
-A Novel Approach to Detecting Hallucinations and Reasoning Shortcuts in Large Language Models
-Version 1.0, November 2025
-```
-
-## License
-
-[Specify your license here]
-
-## Contributing
-
-Contributions welcome! Areas of interest:
-- Improved world generation strategies
-- Domain-specific optimizations
-- Additional evaluation metrics
-- Integration with other observability tools
-
-## Support
-
-- **Documentation**: See `docs/CAWS_Whitepaper.md` for full methodology
-- **Issues**: Open an issue for bugs or feature requests
-- **Questions**: [Your contact method]
-
-## Acknowledgments
-
-- CAWS methodology inspired by causal reasoning literature
-- Built with Claude + GPT-4, Langfuse, and Streamlit
-- HaluBench dataset from PatronusAI
-
----
